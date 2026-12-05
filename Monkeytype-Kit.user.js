@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Monkeytype Kit Full (Archive + Jail + Hotlist + Dictation + Key Confidence)
 // @namespace    https://monkeytype.com/kit
-// @version      2.3.7
+// @version      2.3.13
 // @description  Bundle: Eternal Archive, Jail, Hotlist, Dictation, Key Confidence + Best WPM. Single Ape Key in Archive panel.
 // @author       kitkat + Grok
 // @match        https://monkeytype.com/*
@@ -10135,56 +10135,57 @@
   function processWord(el) {
     const version = String(settingsVersion);
 
-    // Always evaluate against the original word, not typed extras
-    const word = getOriginalWordText(el);
-    const letters = getOriginalLetters(el);
+    // Exact matches stay on the prompt word. Substring matches include extra
+    // typed letters so a red bigram at the end (e.g. around + extra "un") still paints.
+    const originalWord = getOriginalWordText(el);
+    const letters = getLetters(el);
+    const typedWord = letters.map((l) => l.textContent || '').join('');
 
     if (el.dataset.hotlistDirty === '1') {
       delete el.dataset.hotlistDirty;
     } else {
-      if (el.dataset.hotlistV === version && el.dataset.hotlistW === word) return;
+      if (el.dataset.hotlistV === version && el.dataset.hotlistW === typedWord) return;
     }
 
-    // Clear marks on all letters including extras
-    for (const letter of getLetters(el)) delete letter.dataset.hotlist;
+    for (const letter of letters) delete letter.dataset.hotlist;
 
     if (!letters.length) {
       el.dataset.hotlistV = version;
-      el.dataset.hotlistW = word;
+      el.dataset.hotlistW = typedWord;
       return;
     }
 
     if (!enabled) {
       el.dataset.hotlistV = version;
-      el.dataset.hotlistW = word;
+      el.dataset.hotlistW = typedWord;
       return;
     }
 
-    const mainRanges = [
-      ...findExactRanges(word, mainExact),
-      ...findSubstringRanges(word, mainList)
+    // Highlight can use typed letters (live feedback while correcting).
+    // Custom-list add uses ORIGINAL word only — never typed mistakes.
+    const paintMain = [
+      ...findExactRanges(originalWord, mainExact),
+      ...findSubstringRanges(typedWord, mainList),
+      ...findSubstringRanges(originalWord, mainList)
     ];
-
-    if (mainRanges.length) {
-      applyHighlights(letters, mergeRanges(mainRanges), 'main');
-      addTriggeredWord(word);
-      el.dataset.hotlistV = version;
-      el.dataset.hotlistW = word;
-      return;
+    const paintRed = [
+      ...findExactRanges(originalWord, redExact),
+      ...findSubstringRanges(typedWord, redList),
+      ...findSubstringRanges(originalWord, redList)
+    ];
+    if (paintMain.length) {
+      applyHighlights(letters, mergeRanges(paintMain), 'main');
     }
-
-    const redRanges = [
-      ...findExactRanges(word, redExact),
-      ...findSubstringRanges(word, redList)
-    ];
-
-    if (redRanges.length) {
-      applyHighlights(letters, mergeRanges(redRanges), 'red');
-      addTriggeredWord(word);
+    if (paintRed.length) {
+      applyHighlights(letters, mergeRanges(paintRed), 'red');
+    }
+    // ONLY add if the quote word itself contains a monitored combo
+    if (wordMatchesActiveCombinations(originalWord)) {
+      addTriggeredWord(originalWord);
     }
 
     el.dataset.hotlistV = version;
-    el.dataset.hotlistW = word;
+    el.dataset.hotlistW = typedWord;
   }
 
   function flush() {
@@ -11473,7 +11474,25 @@
     };
   }
 
+  /** Map curly quotes / fancy dashes to plain US keyboard chars */
+  function normalizeUsChar(ch) {
+    if (!ch || typeof ch !== 'string') return ch;
+    if (ch.length !== 1) {
+      // sometimes letter nodes include zero-width; take first real char
+      const m = ch.match(/[^​-‍﻿]/);
+      ch = m ? m[0] : ch[0];
+    }
+    const map = {
+      '‘': "'", '’': "'", '‚': "'", '′': "'",
+      '“': '"', '”': '"', '„': '"', '″': '"',
+      '–': '-', '—': '-', '−': '-',
+      ' ': ' ', ' ': ' ', ' ': ' '
+    };
+    return map[ch] || ch;
+  }
+
   function ensureChar(ch) {
+    ch = normalizeUsChar(ch);
     if (!ch || BASE_CHARS.indexOf(ch) === -1) {
       // Non-US / unknown glyph — ignore for confidence
       return { pressed: 0, incorrect: 0 };
@@ -11868,19 +11887,42 @@
           for (let i = 0; i < letters.length; i++) {
             const cl = letters[i].className || '';
             // Stay on first non-correct letter (including incorrect — user is still fixing it)
-            if (cl.includes('correct')) letterIdx = i + 1;
-            else if (cl.includes('extra')) letterIdx = i + 1;
+            if (cl.includes('correct') && !cl.includes('corrected') && !cl.includes('incorrect')) letterIdx = i + 1;
+            else if (cl.includes('extra')) continue; // skip extras in index of expected slots
             else break; // bare or incorrect = current expected slot
           }
-          if (letterIdx < letters.length) {
-            expected = letters[letterIdx].textContent || '';
-          } else {
+          // count expected slots only (no extras) for letterIdx
+          let expSlots = 0;
+          let targetEl = null;
+          for (let i = 0; i < letters.length; i++) {
+            const cl = letters[i].className || '';
+            if (cl.includes('extra')) continue;
+            if (expSlots === letterIdx) { targetEl = letters[i]; break; }
+            if (cl.includes('correct') && !cl.includes('corrected') && !cl.includes('incorrect')) {
+              expSlots++;
+            } else {
+              targetEl = letters[i];
+              break;
+            }
+          }
+          if (targetEl) {
+            expected = targetEl.textContent || '';
+            letterIdx = expSlots;
+          } else if (letterIdx >= letters.filter(l => !(l.className||'').includes('extra')).length) {
             expected = ' ';
           }
         }
       } catch (err) {}
+      // Fallback: sequential expected flat captured at test start
+      if (expected == null && session && session.expectedFlatLive && session.slotPos != null) {
+        const flat = session.expectedFlatLive;
+        const p = session.slotPos;
+        if (p >= 0 && p < flat.length) expected = flat[p];
+      }
+      if (expected != null) expected = normalizeUsChar(expected);
 
-      const wrong = expected != null && e.key !== expected;
+      const got = normalizeUsChar(e.key);
+      const wrong = expected != null && got !== expected;
       if (!session.keys.length) {
         console.log('[KeyConf] first key recorded', e.key, 'testActive=', isTestActive(), 'resultVis=', isResultVisible());
       }
@@ -12513,54 +12555,206 @@
     const liveErrorKeys = [];
     if (!session._statsApplied) {
       session._statsApplied = true;
-      // Only normal US-keyboard characters enter the confidence list
-      const isUs = (ch) => typeof ch === 'string' && ch.length && BASE_CHARS.indexOf(ch) !== -1;
-      // Per expected word: only count chars up to (and including) the first mistake.
-      // Correct prefix → pressed++; first wrong expected char → incorrect++; rest of word ignored.
-      const typedStream = reconstructTypedChars(session.keys);
-      let ti = 0;
-      for (let wi = 0; wi < expectedWords.length; wi++) {
-        const expWord = expectedWords[wi];
-        const typedWord = [];
-        while (ti < typedStream.length && typedStream[ti].key !== ' ') {
-          typedWord.push(typedStream[ti]);
-          ti++;
-        }
-        if (ti < typedStream.length && typedStream[ti].key === ' ') ti++; // consume space
+      const isUs = (ch) => {
+        ch = normalizeUsChar(ch);
+        return typeof ch === 'string' && ch.length === 1 && BASE_CHARS.indexOf(ch) !== -1;
+      };
 
-        let firstErr = -1;
-        const len = Math.max(expWord.length, typedWord.length);
-        for (let i = 0; i < len; i++) {
-          const e = expWord[i];
-          const t = typedWord[i];
-          if (!t || e === undefined || t.key !== e) { firstErr = i; break; }
+      // ---- ERRORS: max 1 per word, on the EXPECTED letter of the FIRST mistake in time ----
+      // Priority:
+      //  1) Live key log (true first wrong keystroke in that word)
+      //  2) Result history leftmost corrected/incorrect (only if live missed the word)
+      //  3) Align fallback
+      const expectedPressed = Object.create(null);
+      const expectedIncorrect = Object.create(null);
+      const erroredWordIdx = new Set();
+
+      function bumpPressed(ch) {
+        ch = normalizeUsChar(ch);
+        if (!isUs(ch)) return;
+        expectedPressed[ch] = (expectedPressed[ch] || 0) + 1;
+      }
+      function bumpIncorrect(ch, meta) {
+        ch = normalizeUsChar(ch);
+        if (!isUs(ch)) return false;
+        expectedIncorrect[ch] = (expectedIncorrect[ch] || 0) + 1;
+        liveErrorKeys.push(Object.assign({ expected: ch }, meta || {}));
+        return true;
+      }
+
+      for (let wi = 0; wi < expectedWords.length; wi++) {
+        for (const ch of expectedWords[wi]) bumpPressed(ch);
+        if (wi < expectedWords.length - 1) bumpPressed(' ');
+      }
+
+      // --- 1) Live key log: sequential words, first wrong expected char in time ---
+      {
+        let seqWi = 0;
+        let locked = false;
+        for (const k of (session.keys || [])) {
+          if (k.type === 'char' && (k.key === ' ' || normalizeUsChar(k.key) === ' ')) {
+            seqWi++;
+            locked = false;
+            continue;
+          }
+          if (k.type === 'ctrlBackspace') {
+            if (seqWi > 0) seqWi--;
+            locked = erroredWordIdx.has(seqWi);
+            continue;
+          }
+          if (k.type === 'backspace') {
+            // stay in word; unlock so a later mistake can count if we wiped the only error?
+            // Keep locked — first mistake already counted for this word.
+            continue;
+          }
+          if (k.type !== 'char' || !k.wrong) continue;
+          let exp = k.expected != null ? normalizeUsChar(k.expected) : null;
+          if (!exp || !isUs(exp)) continue;
+          if (locked || erroredWordIdx.has(seqWi)) continue;
+          erroredWordIdx.add(seqWi);
+          locked = true;
+          bumpIncorrect(exp, {
+            typed: normalizeUsChar(k.key),
+            expected: exp,
+            wordIdx: seqWi,
+            letterIdx: k.letterIdx,
+            source: 'live-key'
+          });
         }
-        const upto = firstErr < 0 ? expWord.length : firstErr; // correct prefix length
-        for (let i = 0; i < upto; i++) {
-          const ch = expWord[i];
-          if (isUs(ch)) ensureChar(ch).pressed++;
+      }
+
+      // --- 2) Result history: only for words live keys did NOT already count ---
+      let histWords = [];
+      try {
+        const root =
+          document.getElementById('resultWordsHistory') ||
+          document.querySelector('#resultWordsHistory') ||
+          document.querySelector('.resultWordsHistory');
+        if (root) histWords = [...root.querySelectorAll('.word')];
+      } catch (e) {}
+
+      for (let wi = 0; wi < histWords.length; wi++) {
+        if (erroredWordIdx.has(wi)) continue; // live key already has first mistake for this word
+        const w = histWords[wi];
+        const letters = [...w.querySelectorAll('letter, .letter')];
+        const slots = [];
+        for (const el of letters) {
+          const cls = (el.className || '').toLowerCase();
+          if (cls.includes('extra')) continue;
+          slots.push({ el, cls, ch: normalizeUsChar(el.textContent || '') });
         }
-        if (firstErr >= 0 && firstErr < expWord.length) {
-          const ch = expWord[firstErr];
-          if (isUs(ch)) {
-            ensureChar(ch).pressed++; // attempted
-            ensureChar(ch).incorrect++;
-            liveErrorKeys.push({
+        if (!slots.length) continue;
+
+        let errIdx = -1;
+        let errCh = null;
+        for (let i = 0; i < slots.length; i++) {
+          const s = slots[i];
+          if (
+            s.cls.includes('corrected') ||
+            s.cls.includes('incorrect') ||
+            s.cls.includes('missed') ||
+            s.cls.includes('error')
+          ) {
+            errIdx = i;
+            // Prefer expectedWords letter at same index when word text matches
+            const histText = slots.map(x => x.ch).join('');
+            let expWord = null;
+            if (expectedWords[wi] && normalizeUsChar(expectedWords[wi]) === histText) {
+              expWord = expectedWords[wi];
+            } else {
+              for (const ew of expectedWords) {
+                if (normalizeUsChar(ew) === histText) { expWord = ew; break; }
+              }
+            }
+            if (expWord && i < expWord.length) {
+              errCh = normalizeUsChar(expWord[i]);
+            } else if (s.cls.includes('corrected') || s.cls.includes('missed')) {
+              errCh = s.ch; // MT shows expected char on corrected
+            } else {
+              errCh = s.ch;
+            }
+            break;
+          }
+        }
+        if (errIdx < 0) {
+          const hasHint = !!w.querySelector('hint, .hint');
+          const wcls = (w.className || '').toLowerCase();
+          if (hasHint || wcls.includes('error') || wcls.includes('incorrect')) {
+            for (let i = 0; i < slots.length; i++) {
+              if (!slots[i].cls.includes('correct') || slots[i].cls.includes('corrected')) {
+                errIdx = i;
+                errCh = slots[i].ch;
+                const histText = slots.map(x => x.ch).join('');
+                for (const ew of expectedWords) {
+                  if (normalizeUsChar(ew) === histText && i < ew.length) {
+                    errCh = normalizeUsChar(ew[i]);
+                    break;
+                  }
+                }
+                break;
+              }
+            }
+          }
+        }
+        if (errIdx >= 0 && errCh) {
+          erroredWordIdx.add(wi);
+          bumpIncorrect(errCh, {
+            wordIdx: wi,
+            letterIdx: errIdx,
+            word: slots.map(s => s.ch).join(''),
+            source: 'result-history'
+          });
+        }
+      }
+
+      // --- 3) Align fallback only if nothing found ---
+      if (!liveErrorKeys.length && expectedWords.length) {
+        const typedStream = reconstructTypedChars(session.keys || []);
+        let ti = 0;
+        for (let wi = 0; wi < expectedWords.length; wi++) {
+          const expWord = expectedWords[wi];
+          const typedWord = [];
+          while (ti < typedStream.length && typedStream[ti].key !== ' ') {
+            typedWord.push(typedStream[ti]);
+            ti++;
+          }
+          if (ti < typedStream.length && typedStream[ti].key === ' ') ti++;
+          let firstErr = -1;
+          for (let i = 0; i < expWord.length; i++) {
+            const t = typedWord[i];
+            const exp = normalizeUsChar(expWord[i]);
+            const got = t ? normalizeUsChar(t.key) : null;
+            if (!t || got !== exp) { firstErr = i; break; }
+          }
+          if (firstErr >= 0 && !erroredWordIdx.has(wi)) {
+            erroredWordIdx.add(wi);
+            bumpIncorrect(expWord[firstErr], {
+              expected: normalizeUsChar(expWord[firstErr]),
               typed: (typedWord[firstErr] && typedWord[firstErr].key) || '',
-              expected: ch,
               wordIdx: wi,
-              letterIdx: firstErr
+              letterIdx: firstErr,
+              source: 'align-fallback'
             });
           }
-        } else {
-          // fully correct word — already counted all chars above
         }
-        // space between words: count as pressed if US
-        if (wi < expectedWords.length - 1 && isUs(' ')) ensureChar(' ').pressed++;
       }
+
+      for (const ch of Object.keys(expectedIncorrect)) {
+        if ((expectedPressed[ch] || 0) < expectedIncorrect[ch]) {
+          expectedPressed[ch] = expectedIncorrect[ch];
+        }
+      }
+      for (const ch of Object.keys(expectedPressed)) {
+        ensureChar(ch).pressed += expectedPressed[ch];
+      }
+      for (const ch of Object.keys(expectedIncorrect)) {
+        ensureChar(ch).incorrect += expectedIncorrect[ch];
+      }
+
+      console.log('[KeyConf] stats applied: words', expectedWords.length,
+        'hist', histWords.length, 'errors', liveErrorKeys.length, liveErrorKeys);
       saveChars();
     }
-
 
 
     // LIVE digraphs have correct intervals (final-commit timing) but wrong DOM wordIdx.
