@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Monkeytype Kit Full (Archive + Jail + Hotlist + Dictation + Key Confidence)
+// @name         Monkeytype Kit Full (Archive + Jail + Hotlist + Dictation + Key Confidence + Keymap)
 // @namespace    https://monkeytype.com/kit
-// @version      2.3.13
-// @description  Bundle: Eternal Archive, Jail, Hotlist, Dictation, Key Confidence + Best WPM. Single Ape Key in Archive panel.
+// @version      2.4.4
+// @description  Bundle: Eternal Archive, Jail, Hotlist, Dictation, Key Confidence + Best WPM + Keymap Studio. Single Ape Key in Archive panel.
 // @author       kitkat + Grok
 // @match        https://monkeytype.com/*
 // @match        https://www.monkeytype.com/*
@@ -17,6 +17,7 @@
 // @connect      monkeytype.com
 // @connect      localhost
 // @connect      127.0.0.1
+// @connect      akldb.org
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -1122,7 +1123,25 @@
     return (results || []).map(r => matchPendingStumble(r, { noConsume: true }));
   }
 
+  // Master / Expert (advanced): test ends on the first rule break.
+  // Those auto-closed attempts must not enter the archive via live capture.
+  // Successful finishes (100% / zero stumbles, not bailed) are still saved.
+  function shouldSkipDifficultyFail(r) {
+    if (!r) return false;
+    const d = String(r.difficulty || '').toLowerCase().trim();
+    if (d !== 'master' && d !== 'expert' && d !== 'advanced') return false;
+    if (r.bailedOut) return true;
+    const acc = Number(r.acc);
+    if (Number.isFinite(acc) && acc > 0 && acc < 99.999) return true;
+    const stumbled = Number(r.stumbledWords);
+    const stumblePct = Number(r.stumblePct);
+    if (Number.isFinite(stumbled) && stumbled > 0) return true;
+    if (Number.isFinite(stumblePct) && stumblePct > 0) return true;
+    return false;
+  }
+
   async function saveResult(result) {
+
     applyStumbleIndex(result);
     matchPendingStumble(result);
     if (result.stumblePct != null) rememberStumble(result);
@@ -2969,6 +2988,40 @@
           }
         }
       }
+
+      // Pull difficulty if missing (config / result groups / snapshot)
+      if (!r.difficulty || r.difficulty === 'normal') {
+        try {
+          const domD = readResultFromDOM();
+          if (domD && domD.difficulty) r.difficulty = domD.difficulty;
+        } catch (e) {}
+        try {
+          const w = pageWin();
+          const cfg = w?.config || w?.db?.getSnapshot?.()?.config;
+          if (cfg && cfg.difficulty) r.difficulty = String(cfg.difficulty).toLowerCase();
+        } catch (e) {}
+        try {
+          const groups = {};
+          document.querySelectorAll('#result .group, .pageResult .group').forEach(g => {
+            const top = (g.querySelector('.top, .label, .title')?.textContent || '').trim().toLowerCase();
+            const bot = (g.querySelector('.bottom, .val, .value')?.textContent || '').trim().toLowerCase();
+            if (top) groups[top] = bot;
+          });
+          const d = (groups['difficulty'] || '').toLowerCase();
+          if (['normal','expert','master'].includes(d)) r.difficulty = d;
+        } catch (e) {}
+      }
+      r.difficulty = String(r.difficulty || 'normal').toLowerCase();
+
+      // Do not archive auto-failed master/expert restarts
+      if (shouldSkipDifficultyFail(r)) {
+        console.log('[EA] skip difficulty-fail (master/expert auto-close)', {
+          difficulty: r.difficulty, wpm: r.wpm, acc: r.acc,
+          stumbledWords: r.stumbledWords, stumblePct: r.stumblePct, bailedOut: r.bailedOut
+        });
+        return;
+      }
+
       await saveResult(r);
       // If type still missing, one delayed DOM patch (result groups sometimes lag)
       if (r.mode === 'quote' && !['short','medium','long','thicc'].includes(String(r.type || '').toLowerCase())) {
@@ -15423,4 +15476,1753 @@
   };
 
 console.log('[KeyConf] v2.2.60 ready \u2014', WORD_BANKS.reduce((n,b)=>n+b.length,0), 'words in', WORD_BANKS.length, 'shards');
+})();
+
+
+/* ========================================================================
+ * MODULE: Keymap Studio v1.5.1
+ * ======================================================================== */
+(function () {
+  'use strict';
+
+  'use strict';
+
+  const LS_SETTINGS = 'mt_keymap_studio_settings_v1';
+  const LS_LAYOUTS = 'mt_keymap_studio_layouts_v1';
+  const LS_AKL_META = 'mt_keymap_studio_akl_meta_v1';
+  const AKL_API = 'https://akldb.org/api/v1';
+
+  // Nokwts / finger-zone colors (physical position)
+  const FINGER_COLORS = {
+    LP: '#c23b3b', // left pinky  – red
+    LR: '#8b4fcf', // left ring   – purple
+    LM: '#2a9d8f', // left middle – teal
+    LI: '#5a9e3a', // left index  – green
+    LT: '#6b6b6b',
+    RT: '#6b6b6b',
+    RI: '#2a7a6a', // right index – dark teal
+    RM: '#c45c26', // right middle – orange
+    RR: '#3b6fc0', // right ring  – blue
+    RP: '#a83a7a', // right pinky – magenta
+    SP: '#555555',
+  };
+
+
+  // ---- Position-based fingermaps (colors NEVER follow letters) ----
+  // Standard  = classic columns (CODE_FINGER): mid = E,D,C only; index = R,T,F,G,V,B
+  // Nokwts    = mid owns top 3rd+4th (E,R) + home 3rd (D); pinky keeps Z; KeyC stays index
+  // Meteorite = nokwts mid (E,R,D) + KeyX mid + angle bottom (Z→ring). Pinky only Q,A (2);
+  //             ring W,S,Z (3); middle E,R,D,X (4) → on eclipse letters R,L,H,X share color
+  // Angle mod = checkbox; forces Z→ring, X→mid on top of any mode
+
+  // Nokwts: R position is MIDDLE (same as E). K/C is INDEX (not middle).
+  const NOKWTS_POS = {
+    KeyQ: 'LP', KeyW: 'LR', KeyE: 'LM', KeyR: 'LM', KeyT: 'LI',
+    KeyA: 'LP', KeyS: 'LR', KeyD: 'LM', KeyF: 'LI', KeyG: 'LI',
+    KeyZ: 'LP', KeyX: 'LR', KeyC: 'LI', KeyV: 'LI', KeyB: 'LI',
+    // right hand stays standard columns (U = index with Y; I = middle)
+    KeyY: 'RI', KeyU: 'RI', KeyI: 'RM', KeyO: 'RR', KeyP: 'RP',
+    KeyH: 'RI', KeyJ: 'RI', KeyK: 'RM', KeyL: 'RR', Semicolon: 'RP',
+    KeyN: 'RI', KeyM: 'RI', Comma: 'RM', Period: 'RR', Slash: 'RP',
+  };
+  // Meteorite: RLHX middle + angle pinky/ring loads
+  // LP=Q,A (2)  LR=W,S,Z (3)  LM=E,R,D,X (4)  LI=T,F,G,C,V,B
+  const METEORITE_POS = {
+    KeyQ: 'LP', KeyW: 'LR', KeyE: 'LM', KeyR: 'LM', KeyT: 'LI',
+    KeyA: 'LP', KeyS: 'LR', KeyD: 'LM', KeyF: 'LI', KeyG: 'LI',
+    KeyZ: 'LR', KeyX: 'LM', KeyC: 'LI', KeyV: 'LI', KeyB: 'LI',
+    KeyY: 'RI', KeyU: 'RI', KeyI: 'RM', KeyO: 'RR', KeyP: 'RP',
+    KeyH: 'RI', KeyJ: 'RI', KeyK: 'RM', KeyL: 'RR', Semicolon: 'RP',
+    KeyN: 'RI', KeyM: 'RI', Comma: 'RM', Period: 'RR', Slash: 'RP',
+  };
+  // Angle overlay only remaps bottom-left columns
+  const ANGLE_OVERLAY = {
+    KeyZ: 'LR', KeyX: 'LM', KeyC: 'LI', KeyV: 'LI', KeyB: 'LI',
+  };
+
+  function fingerForCode(code, angleMod) {
+    let base = CODE_FINGER[code] || 'SP';
+    if (angleMod && ANGLE_OVERLAY[code]) base = ANGLE_OVERLAY[code];
+    return base;
+  }
+
+  function bootstrapFingersByCode(layout) {
+    const out = {};
+    const form = (layout && layout.form) || 'ansi';
+    const rows = form === 'iso' ? ROWS_ISO : ROWS_ANSI;
+    rows.flat().forEach((code) => {
+      out[code] = CODE_FINGER[code] || 'SP';
+    });
+    if (layout && layout.fingers && layout.map) {
+      Object.entries(layout.map).forEach(([code, lab]) => {
+        if (lab == null || lab === '') return;
+        const f = layout.fingers[String(lab).toLowerCase()];
+        if (f) out[code] = f;
+      });
+    }
+    return out;
+  }
+
+  function positionFingers(layout) {
+    if (layout && layout.fingersByCode && Object.keys(layout.fingersByCode).length) {
+      return layout.fingersByCode;
+    }
+    return bootstrapFingersByCode(layout || {});
+  }
+
+  function ensureFingersByCode(layout) {
+    if (!layout) return layout;
+    if (layout.fingersByCode && Object.keys(layout.fingersByCode).length) return layout;
+    layout.fingersByCode = bootstrapFingersByCode(layout);
+    return layout;
+  }
+
+  function getFingerForKey(code, layout) {
+    const mode = settings.colorMode || 'standard';
+    const angle = !!settings.angleMod;
+    let finger;
+    if (mode === 'meteorite') {
+      finger = METEORITE_POS[code] || CODE_FINGER[code] || 'SP';
+    } else if (mode === 'nokwts') {
+      finger = NOKWTS_POS[code] || CODE_FINGER[code] || 'SP';
+    } else {
+      // standard / off — pure physical columns (mid ≠ index on left)
+      finger = CODE_FINGER[code] || 'SP';
+    }
+    if (angle && ANGLE_OVERLAY[code]) finger = ANGLE_OVERLAY[code];
+    return finger;
+  }
+
+  const CODE_FINGER = {
+    Backquote: 'LP', Digit1: 'LP', Digit2: 'LR', Digit3: 'LM', Digit4: 'LI', Digit5: 'LI',
+    Digit6: 'LI', Digit7: 'RI', Digit8: 'RM', Digit9: 'RR', Digit0: 'RP', Minus: 'RP', Equal: 'RP',
+    Backspace: 'RP',
+    Tab: 'LP', KeyQ: 'LP', KeyW: 'LR', KeyE: 'LM', KeyR: 'LI', KeyT: 'LI',
+    KeyY: 'RI', KeyU: 'RI', KeyI: 'RM', KeyO: 'RR', KeyP: 'RP', BracketLeft: 'RP', BracketRight: 'RP', Backslash: 'RP',
+    CapsLock: 'LP', KeyA: 'LP', KeyS: 'LR', KeyD: 'LM', KeyF: 'LI', KeyG: 'LI',
+    KeyH: 'RI', KeyJ: 'RI', KeyK: 'RM', KeyL: 'RR', Semicolon: 'RP', Quote: 'RP', Enter: 'RP',
+    ShiftLeft: 'LP', KeyZ: 'LP', KeyX: 'LR', KeyC: 'LM', KeyV: 'LI', KeyB: 'LI',
+    KeyN: 'RI', KeyM: 'RI', Comma: 'RM', Period: 'RR', Slash: 'RP', ShiftRight: 'RP',
+    ControlLeft: 'LP', MetaLeft: 'LP', AltLeft: 'LT', Space: 'LT', AltRight: 'RT',
+    MetaRight: 'RP', ContextMenu: 'RP', ControlRight: 'RP',
+    IntlBackslash: 'LP',
+  };
+
+  // Physical side for opposite-shift rule (touch-typing)
+  const LEFT_CODES = new Set([
+    'Backquote', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6',
+    'Tab', 'KeyQ', 'KeyW', 'KeyE', 'KeyR', 'KeyT',
+    'CapsLock', 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG',
+    'ShiftLeft', 'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'IntlBackslash',
+    'ControlLeft', 'MetaLeft', 'AltLeft',
+  ]);
+  const RIGHT_CODES = new Set([
+    'Digit7', 'Digit8', 'Digit9', 'Digit0', 'Minus', 'Equal', 'Backspace',
+    'KeyY', 'KeyU', 'KeyI', 'KeyO', 'KeyP', 'BracketLeft', 'BracketRight', 'Backslash',
+    'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'Semicolon', 'Quote', 'Enter',
+    'KeyN', 'KeyM', 'Comma', 'Period', 'Slash', 'ShiftRight',
+    'AltRight', 'MetaRight', 'ContextMenu', 'ControlRight',
+  ]);
+
+  function makeLayout(name, form, map) {
+    return { name, form, map, builtin: true };
+  }
+
+  const PRESETS = [
+    makeLayout('qwerty', 'ansi', {
+      Backquote: '`', Digit1: '1', Digit2: '2', Digit3: '3', Digit4: '4', Digit5: '5',
+      Digit6: '6', Digit7: '7', Digit8: '8', Digit9: '9', Digit0: '0', Minus: '-', Equal: '=',
+      KeyQ: 'q', KeyW: 'w', KeyE: 'e', KeyR: 'r', KeyT: 't', KeyY: 'y', KeyU: 'u', KeyI: 'i', KeyO: 'o', KeyP: 'p',
+      BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+      KeyA: 'a', KeyS: 's', KeyD: 'd', KeyF: 'f', KeyG: 'g', KeyH: 'h', KeyJ: 'j', KeyK: 'k', KeyL: 'l',
+      Semicolon: ';', Quote: "'",
+      KeyZ: 'z', KeyX: 'x', KeyC: 'c', KeyV: 'v', KeyB: 'b', KeyN: 'n', KeyM: 'm', Comma: ',', Period: '.', Slash: '/',
+      Space: '␣',
+    }),
+    makeLayout('dvorak', 'ansi', {
+      Backquote: '`', Digit1: '1', Digit2: '2', Digit3: '3', Digit4: '4', Digit5: '5',
+      Digit6: '6', Digit7: '7', Digit8: '8', Digit9: '9', Digit0: '0', Minus: '[', Equal: ']',
+      KeyQ: "'", KeyW: ',', KeyE: '.', KeyR: 'p', KeyT: 'y', KeyY: 'f', KeyU: 'g', KeyI: 'c', KeyO: 'r', KeyP: 'l',
+      BracketLeft: '/', BracketRight: '=', Backslash: '\\',
+      KeyA: 'a', KeyS: 'o', KeyD: 'e', KeyF: 'u', KeyG: 'i', KeyH: 'd', KeyJ: 'h', KeyK: 't', KeyL: 'n',
+      Semicolon: 's', Quote: '-',
+      KeyZ: ';', KeyX: 'q', KeyC: 'j', KeyV: 'k', KeyB: 'x', KeyN: 'b', KeyM: 'm', Comma: 'w', Period: 'v', Slash: 'z',
+      Space: '␣',
+    }),
+    makeLayout('colemak', 'ansi', {
+      Backquote: '`', Digit1: '1', Digit2: '2', Digit3: '3', Digit4: '4', Digit5: '5',
+      Digit6: '6', Digit7: '7', Digit8: '8', Digit9: '9', Digit0: '0', Minus: '-', Equal: '=',
+      KeyQ: 'q', KeyW: 'w', KeyE: 'f', KeyR: 'p', KeyT: 'g', KeyY: 'j', KeyU: 'l', KeyI: 'u', KeyO: 'y', KeyP: ';',
+      BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+      KeyA: 'a', KeyS: 'r', KeyD: 's', KeyF: 't', KeyG: 'd', KeyH: 'h', KeyJ: 'n', KeyK: 'e', KeyL: 'i',
+      Semicolon: 'o', Quote: "'",
+      KeyZ: 'z', KeyX: 'x', KeyC: 'c', KeyV: 'v', KeyB: 'b', KeyN: 'k', KeyM: 'm', Comma: ',', Period: '.', Slash: '/',
+      Space: '␣',
+    }),
+    makeLayout('colemak_dh', 'ansi', {
+      Backquote: '`', Digit1: '1', Digit2: '2', Digit3: '3', Digit4: '4', Digit5: '5',
+      Digit6: '6', Digit7: '7', Digit8: '8', Digit9: '9', Digit0: '0', Minus: '-', Equal: '=',
+      KeyQ: 'q', KeyW: 'w', KeyE: 'f', KeyR: 'p', KeyT: 'b', KeyY: 'j', KeyU: 'l', KeyI: 'u', KeyO: 'y', KeyP: ';',
+      BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+      KeyA: 'a', KeyS: 'r', KeyD: 's', KeyF: 't', KeyG: 'g', KeyH: 'm', KeyJ: 'n', KeyK: 'e', KeyL: 'i',
+      Semicolon: 'o', Quote: "'",
+      KeyZ: 'z', KeyX: 'x', KeyC: 'c', KeyV: 'd', KeyB: 'v', KeyN: 'k', KeyM: 'h', Comma: ',', Period: '.', Slash: '/',
+      Space: '␣',
+    }),
+    makeLayout('graphite', 'ansi', {
+      Backquote: '`', Digit1: '1', Digit2: '2', Digit3: '3', Digit4: '4', Digit5: '5',
+      Digit6: '6', Digit7: '7', Digit8: '8', Digit9: '9', Digit0: '0', Minus: '[', Equal: ']',
+      KeyQ: 'b', KeyW: 'l', KeyE: 'd', KeyR: 'w', KeyT: 'z', KeyY: "'", KeyU: 'f', KeyI: 'o', KeyO: 'u', KeyP: 'j',
+      BracketLeft: ';', BracketRight: '=', Backslash: '\\',
+      KeyA: 'n', KeyS: 'r', KeyD: 't', KeyF: 's', KeyG: 'g', KeyH: 'y', KeyJ: 'h', KeyK: 'a', KeyL: 'e',
+      Semicolon: 'i', Quote: ',',
+      KeyZ: 'q', KeyX: 'x', KeyC: 'm', KeyV: 'c', KeyB: 'v', KeyN: 'k', KeyM: 'p', Comma: '.', Period: '-', Slash: '/',
+      Space: '␣',
+    }),
+    makeLayout('eclipse', 'ansi', {
+      Backquote: '`', Digit1: '1', Digit2: '2', Digit3: '3', Digit4: '4', Digit5: '5',
+      Digit6: '6', Digit7: '7', Digit8: '8', Digit9: '9', Digit0: '0', Minus: '-', Equal: '=',
+      KeyQ: 'b', KeyW: 'f', KeyE: 'r', KeyR: 'l', KeyT: 'v', KeyY: 'j', KeyU: 'g', KeyI: 'o', KeyO: 'u', KeyP: '.',
+      BracketLeft: ',', BracketRight: '[', Backslash: ']',
+      KeyA: 'n', KeyS: 's', KeyD: 'h', KeyF: 't', KeyG: 'd', KeyH: 'c', KeyJ: 'y', KeyK: 'a', KeyL: 'e',
+      Semicolon: 'i', Quote: '/',
+      KeyZ: 'z', KeyX: 'x', KeyC: 'k', KeyV: 'm', KeyB: 'q', KeyN: 'p', KeyM: 'w', Comma: "'", Period: ';', Slash: '\\',
+      Space: '␣',
+    }),
+    makeLayout('workman', 'ansi', {
+      Backquote: '`', Digit1: '1', Digit2: '2', Digit3: '3', Digit4: '4', Digit5: '5',
+      Digit6: '6', Digit7: '7', Digit8: '8', Digit9: '9', Digit0: '0', Minus: '-', Equal: '=',
+      KeyQ: 'q', KeyW: 'd', KeyE: 'r', KeyR: 'w', KeyT: 'b', KeyY: 'j', KeyU: 'f', KeyI: 'u', KeyO: 'p', KeyP: ';',
+      BracketLeft: '[', BracketRight: ']', Backslash: '\\',
+      KeyA: 'a', KeyS: 's', KeyD: 'h', KeyF: 't', KeyG: 'g', KeyH: 'y', KeyJ: 'n', KeyK: 'e', KeyL: 'o',
+      Semicolon: 'i', Quote: "'",
+      KeyZ: 'z', KeyX: 'x', KeyC: 'm', KeyV: 'c', KeyB: 'v', KeyN: 'k', KeyM: 'l', Comma: ',', Period: '.', Slash: '/',
+      Space: '␣',
+    }),
+  ];
+
+  const ROWS_ANSI = [
+    ['Backquote', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'Digit0', 'Minus', 'Equal', 'Backspace'],
+    ['Tab', 'KeyQ', 'KeyW', 'KeyE', 'KeyR', 'KeyT', 'KeyY', 'KeyU', 'KeyI', 'KeyO', 'KeyP', 'BracketLeft', 'BracketRight', 'Backslash'],
+    ['CapsLock', 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'Semicolon', 'Quote', 'Enter'],
+    ['ShiftLeft', 'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'KeyN', 'KeyM', 'Comma', 'Period', 'Slash', 'ShiftRight'],
+    ['ControlLeft', 'MetaLeft', 'AltLeft', 'Space', 'AltRight', 'MetaRight', 'ContextMenu', 'ControlRight'],
+  ];
+
+  const ROWS_ISO = [
+    ['Backquote', 'Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'Digit0', 'Minus', 'Equal', 'Backspace'],
+    ['Tab', 'KeyQ', 'KeyW', 'KeyE', 'KeyR', 'KeyT', 'KeyY', 'KeyU', 'KeyI', 'KeyO', 'KeyP', 'BracketLeft', 'BracketRight', 'Enter'],
+    ['CapsLock', 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'KeyG', 'KeyH', 'KeyJ', 'KeyK', 'KeyL', 'Semicolon', 'Quote', 'Backslash'],
+    ['ShiftLeft', 'IntlBackslash', 'KeyZ', 'KeyX', 'KeyC', 'KeyV', 'KeyB', 'KeyN', 'KeyM', 'Comma', 'Period', 'Slash', 'ShiftRight'],
+    ['ControlLeft', 'MetaLeft', 'AltLeft', 'Space', 'AltRight', 'MetaRight', 'ContextMenu', 'ControlRight'],
+  ];
+
+  const WIDE = {
+    Backspace: 2, Tab: 1.5, CapsLock: 1.75, Enter: 2.25, ShiftLeft: 2.25, ShiftRight: 2.75, Backslash: 1.5,
+    ControlLeft: 1.25, ControlRight: 1.25, MetaLeft: 1.25, MetaRight: 1.25,
+    AltLeft: 1.25, AltRight: 1.25, ContextMenu: 1.25, Space: 6.25, IntlBackslash: 1,
+  };
+
+  const MOD_LABELS = {
+    Backspace: '⌫', Tab: 'Tab', CapsLock: 'caps', Enter: '↵',
+    ShiftLeft: 'lshift', ShiftRight: 'rshift',
+    ControlLeft: 'ctrl', ControlRight: 'ctrl',
+    MetaLeft: 'win', MetaRight: 'win',
+    AltLeft: 'alt', AltRight: 'alt', ContextMenu: 'menu',
+    Space: '␣', IntlBackslash: '<>',
+  };
+
+
+  // Shift pair by CHARACTER identity (moves with the letter when you edit/swap keys).
+  // layout.shiftMap[code] still wins if the user set an explicit override on that slot.
+  const CHAR_SHIFT = {
+    '`': '~', '1': '!', '2': '@', '3': '#', '4': '$', '5': '%',
+    '6': '^', '7': '&', '8': '*', '9': '(', '0': ')', '-': '_', '=': '+',
+    '[': '{', ']': '}', '\\': '|',
+    ';': ':', "'": '"', ',': '<', '.': '>', '/': '?',
+  };
+  // Physical fallback only when the slot has no letter label yet
+  const US_SHIFT = {
+    Backquote: '~', Digit1: '!', Digit2: '@', Digit3: '#', Digit4: '$', Digit5: '%',
+    Digit6: '^', Digit7: '&', Digit8: '*', Digit9: '(', Digit0: ')', Minus: '_', Equal: '+',
+    BracketLeft: '{', BracketRight: '}', Backslash: '|',
+    Semicolon: ':', Quote: '"', Comma: '<', Period: '>', Slash: '?',
+  };
+  let shiftLayerHeld = false;
+
+  function shiftedLabel(code, layout) {
+    if (layout && layout.shiftMap && layout.shiftMap[code] != null) {
+      return layout.shiftMap[code];
+    }
+    const base = labelFor(code, layout);
+    if (base == null || base === '' || base === '·') {
+      return US_SHIFT[code] != null ? US_SHIFT[code] : base;
+    }
+    const s = String(base);
+    if (s.length === 1 && /[a-z]/i.test(s)) return s.toUpperCase();
+    if (CHAR_SHIFT[s] != null) return CHAR_SHIFT[s];
+    // already a shifted glyph sitting on the key
+    return s;
+  }
+
+  function applyBoardLayer(shifted) {
+    const board = document.getElementById('mt-kms-board');
+    if (!board) return;
+    const layout = getLayoutByName(settings.layoutName);
+    board.querySelectorAll('.kms-key[data-code]').forEach((el) => {
+      const code = el.dataset.code;
+      if (MOD_LABELS[code] && !(layout.map && layout.map[code])) {
+        // keep mod labels (Tab, lshift, …)
+        el.textContent = MOD_LABELS[code];
+        return;
+      }
+      const lab = shifted ? shiftedLabel(code, layout) : labelFor(code, layout);
+      el.dataset.label = lab == null ? '' : String(lab);
+      el.textContent = lab == null || lab === '' ? '' : lab;
+    });
+  }
+
+
+  function defaultSettings() {
+    return {
+      enabled: true,
+      layoutName: 'qwerty',
+      form: 'ansi',
+      style: 'staggered',
+      colorMode: 'standard', // off | standard | nokwts | meteorite  (angle = separate checkbox)
+      highlight: 'next', // off | react | next
+      showMods: true,
+      showTopRow: true,
+      size: 1,
+      hideNativeKeymap: true,
+      angleMod: false,
+    };
+  }
+
+  function loadSettings() {
+    try {
+      const s = { ...defaultSettings(), ...JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}') };
+      // migrate old "fingers" → nokwts
+      if (s.colorMode === 'fingers') s.colorMode = 'nokwts';
+      return s;
+    } catch (e) {
+      return defaultSettings();
+    }
+  }
+
+  function saveSettings(s) {
+    localStorage.setItem(LS_SETTINGS, JSON.stringify(s));
+  }
+
+  function loadCustomLayouts() {
+    try {
+      return JSON.parse(localStorage.getItem(LS_LAYOUTS) || '[]') || [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveCustomLayouts(list) {
+    localStorage.setItem(LS_LAYOUTS, JSON.stringify(list));
+  }
+
+  function sanitizeLayoutName(name) {
+    let s = String(name || 'layout').trim();
+    // Strip discord emoji tokens like <:SkullCat:9744...>
+    s = s.replace(/<a?:\w+:\d+>/g, '');
+    // Keep letters, digits, underscore, hyphen, space, dot
+    s = s.replace(/[^\w\s.\-]+/g, '').replace(/\s+/g, ' ').trim();
+    if (!s) s = 'layout';
+    return s.slice(0, 48);
+  }
+
+  function allLayouts() {
+    const by = new Map();
+    const CORE_BUILTINS = new Set(['qwerty', 'eclipse', 'graphite', 'colemak', 'colemak_dh', 'dvorak', 'workman']);
+
+    // Builtins
+    PRESETS.forEach((l) => {
+      by.set(l.name, {
+        ...l,
+        builtin: true,
+        meta: {
+          ...(l.meta || {}),
+          likes: l.name === 'qwerty' ? 1000000000 : (l.meta && l.meta.likes) || 0,
+          source: 'builtin',
+        },
+      });
+    });
+
+    // Customs / akldb (overwrite builtins of same name when akldb/custom present)
+    loadCustomLayouts().forEach((l) => {
+      const likes = (l.meta && l.meta.likes) || 0;
+      if (l.meta && l.meta.source === 'akldb' && likes < 2) return;
+      const name = sanitizeLayoutName(l.name);
+      by.set(name, { ...l, name, builtin: false });
+    });
+
+    const hasAkldb = Array.from(by.values()).some((l) => l.meta && l.meta.source === 'akldb');
+    let list = Array.from(by.values());
+    if (hasAkldb) {
+      list = list.filter((l) => {
+        if (CORE_BUILTINS.has(l.name)) return true;
+        if (l.meta && l.meta.source === 'akldb') return (l.meta.likes || 0) >= 2;
+        if (l.meta && l.meta.source === 'custom') return true;
+        if (!l.builtin) return true;
+        return false;
+      });
+    }
+
+    // Partition: user customs first, then library (qwerty top, then by likes)
+    const isUserCustom = (l) =>
+      !l.builtin && (!l.meta || l.meta.source === 'custom' || l.meta.userSaved);
+
+    const customs = list.filter(isUserCustom).sort((a, b) => a.name.localeCompare(b.name));
+    const library = list.filter((l) => !isUserCustom(l)).sort((a, b) => {
+      if (a.name === 'qwerty') return -1;
+      if (b.name === 'qwerty') return 1;
+      const la = (a.meta && a.meta.likes) || 0;
+      const lb = (b.meta && b.meta.likes) || 0;
+      if (lb !== la) return lb - la;
+      return a.name.localeCompare(b.name);
+    });
+
+    // Marker object for UI separator (not a real layout)
+    const sep = { name: '────────', builtin: true, meta: { source: 'sep', likes: -1 }, map: {}, _sep: true };
+    if (customs.length) return [...customs, sep, ...library];
+    return library;
+  }
+
+
+  // Official eclipse fingermap from akldb (LM covers r,l on top + h on home)
+  const ECLIPSE_FINGERS = {
+    // Official akldb eclipse (LM = r,l on top + h on home)
+    b:'LP',f:'LR',r:'LM',l:'LM',v:'LI',j:'RI',g:'RI',o:'RM',u:'RR','.':'RP',',':'RP',
+    n:'LP',s:'LR',h:'LM',t:'LI',d:'LI',c:'RI',y:'RI',a:'RM',e:'RR',i:'RP',
+    z:'LP',x:'LR',k:'LI',m:'LI',q:'LI',p:'RI',w:'RI',"'":'RM',';':'RR',
+  };
+  function getLayoutByName(name) {
+    let l = allLayouts().find((x) => x.name === name) || PRESETS[0];
+    // Shallow copy so we never mutate the stored object in-place accidentally
+    l = {
+      ...l,
+      map: { ...(l.map || {}) },
+      fingers: l.fingers ? { ...l.fingers } : undefined,
+      fingersByCode: l.fingersByCode ? { ...l.fingersByCode } : undefined,
+      meta: l.meta ? { ...l.meta } : undefined,
+    };
+    if (l.name === 'eclipse') {
+      if (!l.fingers) l.fingers = { ...ECLIPSE_FINGERS };
+      // Physical ANSI placement for eclipse punctuation:
+      // top: . , [ ]   home: i then /   bottom: ' ; then \
+      l.map.KeyP = '.';
+      l.map.BracketLeft = ',';
+      l.map.BracketRight = '[';
+      l.map.Backslash = ']';
+      l.map.Semicolon = 'i';
+      l.map.Quote = '/';
+      l.map.Comma = "'";
+      l.map.Period = ';';
+      l.map.Slash = '\\';
+    }
+    // Freeze colors onto physical positions once; later letter edits must not recolor.
+    ensureFingersByCode(l);
+    return l;
+  }
+
+  let settings = loadSettings();
+
+  function injectStyles() {
+    let st = document.getElementById('mt-kms-style');
+    if (!st) {
+      st = document.createElement('style');
+      st.id = 'mt-kms-style';
+      document.head.appendChild(st);
+    }
+    st.textContent = `
+#mt-kms-root {
+  --kms-key-h: calc(2.05rem * var(--kms-scale, 1));
+  --kms-key-gap: calc(0.2rem * var(--kms-scale, 1));
+  --kms-unit: calc(2rem * var(--kms-scale, 1));
+  font-family: var(--font, Roboto Mono, monospace);
+  color: var(--text-color, #d1d0c5);
+  user-select: none;
+  margin: 0.85rem auto 0.25rem;
+  width: max-content;
+  max-width: 100%;
+  clear: both;
+}
+#mt-kms-root.hidden { display: none !important; }
+#mt-kms-board {
+  display: flex;
+  flex-direction: column;
+  gap: var(--kms-key-gap);
+  padding: 0.25rem;
+  width: max-content;
+  margin: 0 auto;
+}
+#mt-kms-board .kms-row {
+  display: flex;
+  gap: var(--kms-key-gap);
+  justify-content: flex-start; /* left-align so wide mods create ANSI stagger */
+}
+#mt-kms-board.matrix .kms-row,
+#mt-kms-board.split_matrix .kms-row {
+  justify-content: center;
+}
+/* ANSI stagger comes from key widths (Tab 1.5, Caps 1.75, Shift 2.25) — no extra row margins */
+#mt-kms-board.staggered .kms-row { margin-left: 0; }
+#mt-kms-board.matrix .kms-row { margin-left: 0 !important; }
+#mt-kms-board.matrix .kms-key { width: var(--kms-unit) !important; }
+#mt-kms-board.split .kms-gap,
+#mt-kms-board.split_matrix .kms-gap {
+  width: calc(var(--kms-unit) * 1.15);
+  flex-shrink: 0;
+}
+#mt-kms-board .kms-key {
+  box-sizing: border-box;
+  height: var(--kms-key-h);
+  flex: 0 0 calc(var(--kms-unit) * var(--kms-w, 1));
+  width: calc(var(--kms-unit) * var(--kms-w, 1));
+  min-width: calc(var(--kms-unit) * var(--kms-w, 1));
+  border-radius: 0.35rem;
+  border: 2px solid var(--sub-color, #646669);
+  background: var(--sub-alt-color, #2c2e31);
+  color: var(--text-color, #d1d0c5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: calc(0.76rem * var(--kms-scale, 1));
+  font-weight: 500;
+  transition: background 0.08s, border-color 0.08s, color 0.08s, transform 0.05s;
+}
+#mt-kms-board .kms-key.mod { font-size: calc(0.6rem * var(--kms-scale, 1)); opacity: 0.9; }
+#mt-kms-board.colors-off .kms-key {
+  background: transparent !important;
+  border-color: var(--main-color, #e2b714);
+  color: var(--text-color, #d1d0c5);
+}
+/* standard = finger stripes by physical column (dungi) */
+#mt-kms-board.colors-standard .kms-key {
+  border-color: color-mix(in srgb, var(--kms-finger, #666) 80%, black);
+  background: var(--kms-finger, #555);
+  color: #111;
+  text-shadow: none;
+}
+/* nokwts = layout fingermap when available */
+#mt-kms-board.colors-meteorite .kms-key,
+#mt-kms-board.colors-anglemod .kms-key,
+#mt-kms-board.colors-nokwts .kms-key {
+  border-color: color-mix(in srgb, var(--kms-finger, #666) 80%, black);
+  background: var(--kms-finger, #555);
+  color: #111;
+  text-shadow: none;
+}
+#mt-kms-board.colors-standard .kms-key.active-next,
+#mt-kms-board.colors-standard .kms-key.active-react,
+#mt-kms-board.colors-standard .kms-key.active-shift,
+#mt-kms-board.colors-nokwts .kms-key.active-next,
+#mt-kms-board.colors-nokwts .kms-key.active-react,
+#mt-kms-board.colors-nokwts .kms-key.active-shift,
+#mt-kms-board.colors-meteorite .kms-key.active-next,
+#mt-kms-board.colors-meteorite .kms-key.active-react,
+#mt-kms-board.colors-meteorite .kms-key.active-shift,
+#mt-kms-board.colors-anglemod .kms-key.active-next,
+#mt-kms-board.colors-anglemod .kms-key.active-react,
+#mt-kms-board.colors-anglemod .kms-key.active-shift,
+#mt-kms-board.colors-off .kms-key.active-next,
+#mt-kms-board.colors-off .kms-key.active-react,
+#mt-kms-board.colors-off .kms-key.active-shift {
+  background: var(--main-color, #e2b714) !important;
+  border-color: var(--main-color, #e2b714) !important;
+  color: var(--bg-color, #323437) !important;
+}
+#mt-kms-board .kms-key.active-react,
+#mt-kms-board .kms-key.active-next {
+  background: var(--main-color, #e2b714) !important;
+  border-color: var(--main-color, #e2b714) !important;
+  color: var(--bg-color, #323437) !important;
+}
+#mt-kms-board .kms-key.active-react { transform: translateY(1px); }
+#mt-kms-board .kms-key.active-shift {
+  background: color-mix(in srgb, var(--main-color, #e2b714) 55%, var(--sub-alt-color, #2c2e31)) !important;
+  border-color: var(--main-color, #e2b714) !important;
+  color: var(--bg-color, #323437) !important;
+}
+#mt-kms-fab {
+  position: fixed;
+  bottom: 4.5rem;
+  right: 1rem;
+  z-index: 99990;
+  background: var(--sub-alt-color, #2c2e31);
+  color: var(--text-color, #d1d0c5);
+  border: 2px solid var(--sub-color, #646669);
+  border-radius: 0.5rem;
+  padding: 0.35rem 0.65rem;
+  font-size: 0.75rem;
+  cursor: pointer;
+  font-family: inherit;
+}
+#mt-kms-fab:hover { border-color: var(--main-color, #e2b714); color: var(--main-color, #e2b714); }
+#mt-kms-panel {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 99999;
+  width: min(420px, 94vw);
+  max-height: 88vh;
+  overflow: auto;
+  background: var(--bg-color, #323437);
+  color: var(--text-color, #d1d0c5);
+  border: 2px solid var(--sub-color, #646669);
+  border-radius: 0.75rem;
+  padding: 1rem 1.1rem 1.2rem;
+  box-shadow: 0 12px 40px rgba(0,0,0,0.45);
+  font-family: var(--font, Roboto Mono, monospace);
+  font-size: 0.85rem;
+}
+#mt-kms-panel.hidden { display: none !important; }
+#mt-kms-panel h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1rem;
+  color: var(--main-color, #e2b714);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+#mt-kms-panel .kms-row-ui {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 0.55rem;
+  align-items: center;
+}
+#mt-kms-panel label { opacity: 0.85; min-width: 5.2rem; }
+#mt-kms-panel select, #mt-kms-panel input[type="text"], #mt-kms-panel input[type="number"] {
+  background: var(--sub-alt-color, #2c2e31);
+  color: var(--text-color, #d1d0c5);
+  border: 1px solid var(--sub-color, #646669);
+  border-radius: 0.35rem;
+  padding: 0.25rem 0.4rem;
+  font: inherit;
+}
+#mt-kms-panel button {
+  background: var(--sub-alt-color, #2c2e31);
+  color: var(--text-color, #d1d0c5);
+  border: 1px solid var(--sub-color, #646669);
+  border-radius: 0.35rem;
+  padding: 0.3rem 0.55rem;
+  cursor: pointer;
+  font: inherit;
+}
+#mt-kms-panel button:hover {
+  border-color: var(--main-color, #e2b714);
+  color: var(--main-color, #e2b714);
+}
+#mt-kms-panel #kms-akl-info {
+  font-size: 0.72rem;
+  line-height: 1.35;
+  opacity: 0.85;
+  margin: 0.35rem 0 0.5rem;
+  max-height: 9rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+#mt-kms-panel .kms-hint {
+  opacity: 0.65;
+  font-size: 0.75rem;
+  margin: 0.35rem 0 0.7rem;
+  line-height: 1.35;
+}
+#mt-kms-panel textarea {
+  width: 100%;
+  min-height: 6.5rem;
+  background: var(--sub-alt-color, #2c2e31);
+  color: var(--text-color, #d1d0c5);
+  border: 1px solid var(--sub-color, #646669);
+  border-radius: 0.35rem;
+  font: inherit;
+  font-size: 0.72rem;
+  padding: 0.4rem;
+  box-sizing: border-box;
+}
+/* Wide editor overlay — full keyboard shape */
+#mt-kms-editor {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+  background: color-mix(in srgb, var(--bg-color, #323437) 92%, black);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 1rem;
+  overflow: auto;
+  font-family: var(--font, Roboto Mono, monospace);
+  color: var(--text-color, #d1d0c5);
+}
+#mt-kms-editor.hidden { display: none !important; }
+#mt-kms-editor .kms-ed-bar {
+  width: min(920px, 98vw);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin-bottom: 0.85rem;
+}
+#mt-kms-editor .kms-ed-bar select,
+#mt-kms-editor .kms-ed-bar input[type="text"] {
+  background: var(--sub-alt-color, #2c2e31);
+  color: var(--text-color, #d1d0c5);
+  border: 1px solid var(--sub-color, #646669);
+  border-radius: 0.35rem;
+  padding: 0.3rem 0.45rem;
+  font: inherit;
+}
+#mt-kms-editor .kms-ed-bar button {
+  background: var(--sub-alt-color, #2c2e31);
+  color: var(--text-color, #d1d0c5);
+  border: 1px solid var(--sub-color, #646669);
+  border-radius: 0.35rem;
+  padding: 0.3rem 0.6rem;
+  cursor: pointer;
+  font: inherit;
+}
+#mt-kms-editor .kms-ed-bar button:hover {
+  border-color: var(--main-color, #e2b714);
+  color: var(--main-color, #e2b714);
+}
+#mt-kms-editor .kms-ed-hint {
+  width: min(920px, 98vw);
+  opacity: 0.65;
+  font-size: 0.78rem;
+  margin-bottom: 0.75rem;
+}
+#mt-kms-editor .kms-ed-board {
+  --ed-unit: clamp(2.4rem, 4.2vw, 3.4rem);
+  --ed-h: calc(var(--ed-unit) * 0.95);
+  --ed-gap: 0.28rem;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ed-gap);
+  width: max-content;
+  max-width: 100%;
+}
+#mt-kms-editor .kms-ed-row {
+  display: flex;
+  gap: var(--ed-gap);
+  justify-content: flex-start;
+}
+#mt-kms-editor .kms-ed-board.matrix .kms-ed-row { margin-left: 0 !important; }
+#mt-kms-editor .kms-ed-key {
+  box-sizing: border-box;
+  width: calc(var(--ed-unit) * var(--kms-w, 1));
+  height: calc(var(--ed-unit) * 0.95);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid var(--sub-color, #646669);
+  border-radius: 0.4rem;
+  background: var(--sub-alt-color, #2c2e31);
+  cursor: grab;
+  user-select: none;
+  font-size: calc(var(--ed-unit) * 0.42);
+  font-weight: 600;
+  color: var(--text-color, #d1d0c5);
+  font-family: var(--font, Roboto Mono, monospace);
+}
+#mt-kms-editor .kms-ed-key.dragging {
+  opacity: 0.45;
+  cursor: grabbing;
+}
+#mt-kms-editor .kms-ed-key.drag-over {
+  border-color: var(--main-color, #e2b714);
+  background: color-mix(in srgb, var(--main-color, #e2b714) 25%, var(--sub-alt-color, #2c2e31));
+}
+#mt-kms-editor .kms-ed-key.mod {
+  font-size: calc(var(--ed-unit) * 0.28);
+  opacity: 0.85;
+}
+
+body.mt-kms-hide-native #keymap,
+body.mt-kms-hide-native .keymap {
+  display: none !important;
+}
+`;
+  }
+
+  function labelFor(code, layout) {
+    if (layout.map && layout.map[code] != null) return layout.map[code];
+    if (MOD_LABELS[code]) return MOD_LABELS[code];
+    return code.replace(/^Key/, '').replace(/^Digit/, '').toLowerCase();
+  }
+
+  function placeRootUnderText() {
+    const root = document.getElementById('mt-kms-root');
+    if (!root) return;
+    const words =
+      document.getElementById('wordsWrapper') ||
+      document.getElementById('words') ||
+      document.querySelector('#typingTest #words') ||
+      document.querySelector('.pageTest #words');
+    const typing =
+      document.getElementById('typingTest') ||
+      document.querySelector('.pageTest');
+    if (words && words.parentElement) {
+      // insert after words wrapper
+      if (root.previousElementSibling !== words && root.parentElement) {
+        words.parentElement.insertBefore(root, words.nextSibling);
+      } else if (!root.parentElement || root.parentElement !== words.parentElement) {
+        words.parentElement.insertBefore(root, words.nextSibling);
+      }
+    } else if (typing && root.parentElement !== typing) {
+      typing.appendChild(root);
+    }
+  }
+
+  function buildBoard() {
+    const root = document.getElementById('mt-kms-root');
+    if (!root) return;
+    root.innerHTML = '';
+    root.style.setProperty('--kms-scale', String(settings.size || 1));
+
+    const layout = getLayoutByName(settings.layoutName);
+    const form = settings.form || layout.form || 'ansi';
+    const rows = form === 'iso' ? ROWS_ISO : ROWS_ANSI;
+    const board = document.createElement('div');
+    board.id = 'mt-kms-board';
+    board.className = settings.style || 'staggered';
+    board.classList.add('colors-' + (settings.colorMode || 'standard'));
+
+    const isSplit = settings.style === 'split' || settings.style === 'split_matrix';
+
+    rows.forEach((rowCodes, rowIdx) => {
+      if (!settings.showTopRow && rowIdx === 0) return;
+      const row = document.createElement('div');
+      row.className = 'kms-row';
+      // Keep mod keys as invisible spacers so row alignment stays correct
+      const codes = rowCodes.slice();
+      const splitAt = isSplit
+        ? (rowIdx === 4 ? Math.floor(codes.length / 2) : Math.ceil(codes.length / 2))
+        : -1;
+
+      codes.forEach((code, i) => {
+        if (i === splitAt) {
+          const gap = document.createElement('div');
+          gap.className = 'kms-gap';
+          row.appendChild(gap);
+        }
+        const isMod = /^(Control|Meta|Alt|ContextMenu|CapsLock|Shift)/.test(code);
+        if (!settings.showMods && isMod) {
+          // invisible spacer with same width
+          const sp = document.createElement('div');
+          sp.className = 'kms-key kms-spacer';
+          sp.style.setProperty('--kms-w', String(WIDE[code] || 1));
+          sp.style.visibility = 'hidden';
+          sp.style.pointerEvents = 'none';
+          row.appendChild(sp);
+          return;
+        }
+        const key = document.createElement('div');
+        key.className = 'kms-key';
+        if (MOD_LABELS[code] && !(layout.map && layout.map[code])) key.classList.add('mod');
+        key.dataset.code = code;
+        const lab = labelFor(code, layout);
+        key.dataset.label = String(lab).toLowerCase();
+        key.textContent = lab;
+        key.style.setProperty('--kms-w', String(WIDE[code] || 1));
+        const finger = getFingerForKey(code, layout);
+        key.style.setProperty('--kms-finger', FINGER_COLORS[finger] || FINGER_COLORS.SP);
+        row.appendChild(key);
+      });
+
+      // Stretch last key so every row shares the same right edge (gap compensation)
+      const kids = Array.from(row.children).filter((el) => el.classList.contains('kms-key'));
+      if (kids.length) {
+        const refKeys = 14; // number row / Q row key count
+        const refGaps = refKeys - 1;
+        const gaps = kids.length - 1;
+        const extra = refGaps - gaps; // in gap units
+        if (extra > 0) {
+          const last = kids[kids.length - 1];
+          const cur = parseFloat(last.style.getPropertyValue('--kms-w')) || 1;
+          // gap is ~0.1 of unit (0.2rem gap / 2rem unit)
+          last.style.setProperty('--kms-w', String(cur + extra * 0.1));
+        }
+      }
+
+      board.appendChild(row);
+    });
+    root.appendChild(board);
+    placeRootUnderText();
+  }
+
+  function clearHighlight(cls) {
+    document.querySelectorAll('#mt-kms-board .kms-key.' + cls).forEach((el) => el.classList.remove(cls));
+  }
+
+  function highlightCode(code, cls) {
+    if (!code) return;
+    const el = document.querySelector(`#mt-kms-board .kms-key[data-code="${CSS.escape(code)}"]`);
+    if (el) el.classList.add(cls);
+  }
+
+  function oppositeShiftFor(code) {
+    if (!code) return null;
+    if (LEFT_CODES.has(code)) return 'ShiftRight';
+    if (RIGHT_CODES.has(code)) return 'ShiftLeft';
+    // space / ambiguous → prefer left shift
+    return 'ShiftLeft';
+  }
+
+  function findCodeForChar(ch) {
+    if (ch == null || ch === '') return null;
+    const layout = getLayoutByName(settings.layoutName);
+    const raw = String(ch);
+    const want = raw.toLowerCase();
+    if (want === ' ' || want === '␣') return 'Space';
+    for (const [code, lab] of Object.entries(layout.map || {})) {
+      if (String(lab).toLowerCase() === want) return code;
+    }
+    if (/^[a-z]$/.test(want)) return 'Key' + want.toUpperCase();
+    return null;
+  }
+
+  function getNextCharFromTest() {
+    try {
+      const activeWord = document.querySelector('#words .word.active');
+      if (activeWord) {
+        const letters = activeWord.querySelectorAll('letter');
+        for (const L of letters) {
+          if (L.classList.contains('correct') || L.classList.contains('incorrect') || L.classList.contains('extra')) continue;
+          const t = L.textContent;
+          if (t != null && t !== '') return t;
+        }
+        return ' ';
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function updateNextHighlight() {
+    clearHighlight('active-next');
+    clearHighlight('active-shift');
+    if (settings.highlight !== 'next' || !settings.enabled) return;
+    const ch = getNextCharFromTest();
+    if (ch == null) return;
+    const code = findCodeForChar(ch);
+    if (code) highlightCode(code, 'active-next');
+    // Capital / shifted symbol → opposite shift
+    const needsShift =
+      (ch.length === 1 && ch !== ch.toLowerCase() && ch === ch.toUpperCase() && /[A-Z]/.test(ch)) ||
+      (ch.length === 1 && '!@#$%^&*()_+{}|:"<>?~'.includes(ch));
+    if (needsShift && code) {
+      const shiftCode = oppositeShiftFor(code);
+      highlightCode(shiftCode, 'active-shift');
+    }
+  }
+
+  function onKeyDown(e) {
+    if (!settings.enabled) return;
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      if (!shiftLayerHeld) {
+        shiftLayerHeld = true;
+        applyBoardLayer(true);
+      }
+      highlightCode(e.code, 'active-shift');
+    }
+    if (settings.highlight === 'react') {
+      highlightCode(e.code, 'active-react');
+    }
+  }
+
+  function onKeyUp(e) {
+    if (!settings.enabled) return;
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      // only release layer if neither shift is still down
+      if (!e.getModifierState || (!e.getModifierState('Shift'))) {
+        shiftLayerHeld = false;
+        applyBoardLayer(false);
+        clearHighlight('active-shift');
+      }
+    }
+    if (settings.highlight === 'react') {
+      const el = document.querySelector(`#mt-kms-board .kms-key[data-code="${CSS.escape(e.code)}"]`);
+      if (el) el.classList.remove('active-react');
+    }
+    requestAnimationFrame(updateNextHighlight);
+  }
+
+  function ensureFab() {
+    if (document.getElementById('mt-kms-fab')) return;
+    const fab = document.createElement('button');
+    fab.id = 'mt-kms-fab';
+    fab.type = 'button';
+    fab.textContent = 'Keymap';
+    fab.onclick = () => {
+      ensurePanel();
+      const panel = document.getElementById('mt-kms-panel');
+      panel.classList.toggle('hidden');
+      if (!panel.classList.contains('hidden')) syncPanel();
+    };
+    document.body.appendChild(fab);
+  }
+
+  function ensureRoot() {
+    let root = document.getElementById('mt-kms-root');
+    if (!root) {
+      root = document.createElement('div');
+      root.id = 'mt-kms-root';
+      document.body.appendChild(root);
+    }
+    placeRootUnderText();
+    return root;
+  }
+
+
+  function gmFetch(url) {
+    return new Promise((resolve, reject) => {
+      const fn = (typeof GM_xmlhttpRequest === 'function')
+        ? GM_xmlhttpRequest
+        : (typeof GM !== 'undefined' && GM.xmlHttpRequest ? GM.xmlHttpRequest : null);
+      if (!fn) {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = setTimeout(() => { if (ctrl) ctrl.abort(); reject(new Error('timeout')); }, 12000);
+        fetch(url, ctrl ? { signal: ctrl.signal } : {})
+          .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+          .then(d => { clearTimeout(timer); resolve(d); })
+          .catch(e => { clearTimeout(timer); reject(e); });
+        return;
+      }
+      fn({
+        method: 'GET',
+        url,
+        headers: { Accept: 'application/json' },
+        timeout: 12000,
+        onload: (res) => {
+          try {
+            if (res.status >= 200 && res.status < 300) resolve(JSON.parse(res.responseText));
+            else reject(new Error('HTTP ' + res.status));
+          } catch (e) { reject(e); }
+        },
+        onerror: () => reject(new Error('network')),
+        ontimeout: () => reject(new Error('timeout')),
+      });
+    });
+  }
+
+  // Convert akldb spark/1 keys (row/col/char/finger) → { map, fingers }
+
+  function sparkToLayout(name, payload) {
+    const keys = (payload && payload.keys) || (payload && payload.payload && payload.payload.keys) || [];
+    // col 0-9 letter grid; home row may have col 10 → Quote (e.g. gallium /)
+    const codes = [
+      // row0 col10 (extra punct on some layouts e.g. eclipse comma) → BracketLeft
+      ['KeyQ','KeyW','KeyE','KeyR','KeyT','KeyY','KeyU','KeyI','KeyO','KeyP','BracketLeft'],
+      ['KeyA','KeyS','KeyD','KeyF','KeyG','KeyH','KeyJ','KeyK','KeyL','Semicolon','Quote'],
+      ['KeyZ','KeyX','KeyC','KeyV','KeyB','KeyN','KeyM','Comma','Period','Slash'],
+    ];
+    const map = {
+      Backquote: '`', Digit1: '1', Digit2: '2', Digit3: '3', Digit4: '4', Digit5: '5',
+      Digit6: '6', Digit7: '7', Digit8: '8', Digit9: '9', Digit0: '0', Minus: '-', Equal: '=',
+      Space: '␣',
+    };
+    const fingers = {};
+    const used = new Set();
+    keys.forEach((k) => {
+      const row = k.row, col = k.col;
+      const ch = k.char;
+      if (ch == null || ch === '') return;
+      if (row >= 0 && row <= 2 && codes[row] && codes[row][col] != null) {
+        map[codes[row][col]] = ch;
+        used.add(String(ch).toLowerCase());
+      }
+      if (k.finger && String(k.finger).toLowerCase() !== 'other') {
+        fingers[String(ch).toLowerCase()] = k.finger;
+      }
+    });
+    // Optional punct defaults ONLY if that character is not already used
+    const optional = {
+      BracketLeft: '[', BracketRight: ']', Backslash: '\\\\',
+    };
+    Object.entries(optional).forEach(([code, ch]) => {
+      if (map[code] != null && map[code] !== '') return;
+      if (used.has(String(ch).toLowerCase())) return;
+      map[code] = ch;
+      used.add(String(ch).toLowerCase());
+    });
+    // Detect fingermap style from middle-finger load
+    let fm = 'standard';
+    const mid = Object.entries(fingers).filter(([, f]) => f === 'LM' || f === 'RM').map(([c]) => c);
+    const lm = Object.entries(fingers).filter(([, f]) => f === 'LM').map(([c]) => c);
+    if (lm.length >= 4) fm = 'meteorite';
+    else if (lm.length === 3) fm = 'nokwts';
+    else if (lm.length > 0) fm = 'nokwts';
+    const layout = {
+      name: sanitizeLayoutName(name),
+      form: 'ansi',
+      map,
+      fingers,
+      meta: { source: 'akldb', fingermap: fm, likes: 0 },
+    };
+    // Freeze colors onto key positions once (letter→finger applied only at import time).
+    layout.fingersByCode = bootstrapFingersByCode(layout);
+    return layout;
+  }
+
+
+  async function updateFromAkldb() {
+    const btn = document.querySelector('#kms-akl-update');
+    if (btn) { btn.disabled = true; btn.textContent = 'listing…'; }
+    try {
+      // Phase 1: list only — most liked, stop once like_count drops below 2
+      const collected = [];
+      const seen = new Set();
+      let cursor = null;
+      for (let page = 0; page < 8; page++) {
+        let url = AKL_API + '/layouts?format=spark/1&sort=like_count&limit=50';
+        if (cursor) url += '&cursor=' + encodeURIComponent(cursor);
+        const data = await gmFetch(url);
+        const items = data.items || [];
+        let below = 0;
+        for (const it of items) {
+          if (!it || !it.name || seen.has(it.name) || it.deleted) continue;
+          seen.add(it.name);
+          if ((it.like_count || 0) >= 2) collected.push(it);
+          else below++;
+        }
+        cursor = data.next_cursor || null;
+        if (btn) btn.textContent = 'listing… ' + collected.length;
+        // stop early: page mostly below threshold or no cursor
+        if (!cursor || below > items.length * 0.6) break;
+        if (collected.length >= 60) break;
+      }
+      // Always force these popular layouts into the fetch list (even if listing missed them)
+      for (const name of ['eclipse','graphite','gallium','colemak','colemak_dh','dvorak','workman','canary','sturdy','nerps','mtgap','semimak','meteorite','nokwts','opal','opaline']) {
+        if (!seen.has(name)) {
+          collected.push({ name, like_count: 2 });
+          seen.add(name);
+        } else {
+          // ensure already-listed cores still get full payload refresh
+          const hit = collected.find((x) => x.name === name);
+          if (!hit) collected.push({ name, like_count: 2 });
+        }
+      }
+
+      // Phase 2: fetch full payloads (cap 40 to stay fast)
+      const toFetch = collected.slice(0, 50);
+      const imported = [];
+      let ok = 0, fail = 0;
+      for (let i = 0; i < toFetch.length; i++) {
+        const it = toFetch[i];
+        if (btn) btn.textContent = 'import ' + (i + 1) + '/' + toFetch.length;
+        try {
+          const full = await gmFetch(AKL_API + '/layouts/' + encodeURIComponent(it.name) + '?format=spark/1&full=1');
+          const body = (full && full.payload) ? full.payload : full;
+          const keys = (body && body.keys) || [];
+          const fingers = keys.map(k => k.finger).filter(Boolean);
+          const isCore = ['eclipse','graphite','colemak','colemak_dh','dvorak','workman','qwerty'].includes(String(it.name).toLowerCase());
+          if (!isCore && fingers.length && fingers.every(f => String(f).toLowerCase() === 'other')) {
+            fail++;
+            continue;
+          }
+          const lay = sparkToLayout(it.name, body);
+          if (String(it.name).toLowerCase() === 'eclipse') {
+            lay.map = lay.map || {};
+            // ANSI physical: . , [ ] / and \ placement
+            lay.map.KeyP = '.';
+            lay.map.BracketLeft = ',';
+            lay.map.BracketRight = '[';
+            lay.map.Backslash = ']';
+            lay.map.Semicolon = lay.map.Semicolon || 'i';
+            lay.map.Quote = '/';
+            lay.map.Comma = "'";
+            lay.map.Period = ';';
+            lay.map.Slash = '\\';
+          }
+
+          lay.meta = {
+            ...(lay.meta || {}),
+            source: 'akldb',
+            likes: it.like_count || full.like_count || 0,
+            owner: it.owner || full.owner || '',
+            id: it.id || full.id || '',
+            created: full.created_at || it.created_at || '',
+            modified: full.modified_at || it.modified_at || '',
+            link: full.link || it.link || '',
+          };
+          imported.push(lay);
+          ok++;
+        } catch (e) {
+          fail++;
+        }
+      }
+
+      // Merge into storage (keep user customs)
+      const customs = loadCustomLayouts().filter(l => !(l.meta && l.meta.source === 'akldb'));
+      const byName = {};
+      imported.forEach(l => { byName[l.name] = l; });
+      // keep previous akldb entries not in this batch
+      loadCustomLayouts().forEach(l => {
+        if (l.meta && l.meta.source === 'akldb' && !byName[l.name]) byName[l.name] = l;
+      });
+      const merged = customs.concat(Object.values(byName));
+      saveCustomLayouts(merged);
+      fillLayoutSelect();
+      buildBoard();
+      alert('akldb: ' + ok + ' layouts imported (≥2 likes).' + (fail ? ' ' + fail + ' skipped.' : ''));
+    } catch (err) {
+      console.error('[KeymapStudio] akldb', err);
+      alert('akldb update failed: ' + (err && err.message ? err.message : err));
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'update akldb'; }
+    }
+  }
+
+
+  function fillLayoutSelect(filter) {
+    const sel = document.querySelector('#kms-layout');
+    if (!sel) return;
+    const q = (filter || '').trim().toLowerCase();
+    // allLayouts already returns customs → sep → library
+    const layouts = allLayouts();
+    sel.innerHTML = '';
+    layouts.forEach((l) => {
+      if (l._sep) {
+        if (q) return;
+        const opt = document.createElement('option');
+        opt.disabled = true;
+        opt.textContent = '──────── library ────────';
+        opt.value = '';
+        sel.appendChild(opt);
+        return;
+      }
+      if (q && !l.name.toLowerCase().includes(q)) return;
+      const opt = document.createElement('option');
+      opt.value = l.name;
+      const likes = l.meta && l.meta.likes != null && l.meta.source !== 'custom'
+        ? ' ★' + l.meta.likes : '';
+      const tag = (l.meta && l.meta.source === 'custom') || l.meta && l.meta.userSaved
+        ? ' (custom)'
+        : (l.meta && l.meta.source === 'akldb' ? likes : (l.builtin ? '' : ' (custom)'));
+      opt.textContent = l.name + tag;
+      if (l.name === settings.layoutName) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  }
+
+    function showAklInfo(lay) {
+    /* panel info removed — use Info button */
+  }
+
+  function openLayoutInfo() {
+    const lay = getLayoutByName(settings.layoutName);
+    const name = (lay && lay.name) ? lay.name : settings.layoutName;
+    const url = 'https://akl.gg/';
+    window.open(url, '_blank', 'noopener');
+  }
+
+
+
+  function ensurePanel() {
+    if (document.getElementById('mt-kms-panel')) return;
+    const panel = document.createElement('div');
+    panel.id = 'mt-kms-panel';
+    panel.className = 'hidden';
+    panel.innerHTML = `
+      <h2><span>Keymap Studio</span><button type="button" id="kms-close">✕</button></h2>
+      <p class="kms-hint">Cosmetic only — does not change keys sent to Monkeytype. Form/style live in the editor.</p>
+      <div class="kms-row-ui">
+        <label>Enabled</label>
+        <button type="button" id="kms-toggle">on</button>
+      </div>
+      <div class="kms-row-ui" style="flex-direction:column;align-items:stretch">
+        <div style="display:flex;gap:0.45rem;align-items:center;margin-bottom:0.35rem">
+          <label style="min-width:5rem">Layout</label>
+          <input id="kms-layout-filter" type="text" placeholder="" style="flex:1;box-sizing:border-box">
+        </div>
+        <select id="kms-layout" size="7" style="width:100%;height:8.5rem;margin-bottom:0.35rem"></select>
+        <div style="display:flex;gap:0.35rem;flex-wrap:wrap">
+          <button type="button" id="kms-dup">clone</button>
+          <button type="button" id="kms-del">delete</button>
+          <button type="button" id="kms-akl-update">update akldb</button>
+        </div>
+      </div>
+      <div class="kms-row-ui"><button type="button" id="kms-info">info</button></div>
+      <div class="kms-row-ui">
+        <label>Fingermap</label>
+        <select id="kms-color">
+          <option value="off">off</option>
+          <option value="standard">standard</option>
+          <option value="nokwts">nokwts</option>
+          <option value="meteorite">meteorite</option>
+        </select>
+      </div>
+      <div class="kms-row-ui">
+        <label>Size</label>
+        <button type="button" id="kms-size-down">−5%</button>
+        <span id="kms-size-val">100%</span>
+        <button type="button" id="kms-size-up">+5%</button>
+        <label><input type="checkbox" id="kms-mods"> modifiers</label>
+        <label><input type="checkbox" id="kms-top"> number row</label>
+        <label><input type="checkbox" id="kms-angle"> angle mod fingers</label>
+        <label><input type="checkbox" id="kms-hide-native"> hide MT keymap</label>
+      </div>
+      <div class="kms-row-ui">
+        <button type="button" id="kms-export">export</button>
+        <button type="button" id="kms-import">import</button>
+        <button type="button" id="kms-edit">edit layout…</button>
+      </div>
+      <div id="kms-io" class="hidden" style="margin-top:0.6rem">
+        <textarea id="kms-io-text" placeholder="Paste layout JSON…"></textarea>
+        <div class="kms-row-ui">
+          <button type="button" id="kms-io-apply">apply import</button>
+          <button type="button" id="kms-io-close">close</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(panel);
+
+    panel.querySelector('#kms-close').onclick = () => panel.classList.add('hidden');
+    panel.querySelector('#kms-toggle').onclick = () => {
+      settings.enabled = !settings.enabled;
+      saveSettings(settings);
+      applyAll();
+      syncPanel();
+    };
+    panel.querySelector('#kms-layout').onchange = (e) => {
+      if (!e.target.value) return; // separator
+      settings.layoutName = e.target.value;
+      const lay = getLayoutByName(settings.layoutName);
+      if (lay.form) settings.form = lay.form;
+      // Manually saved custom keeps its fingermap; otherwise default to off
+      if (lay.meta && lay.meta.userSaved && lay.meta.fingermap) {
+        settings.colorMode = lay.meta.fingermap;
+      } else if (lay.meta && lay.meta.userSaved && lay.meta.savedColorMode) {
+        settings.colorMode = lay.meta.savedColorMode;
+      } else {
+        settings.colorMode = 'off';
+      }
+      saveSettings(settings);
+      applyAll();
+      syncPanel();
+    };
+    const filt = panel.querySelector('#kms-layout-filter');
+    if (filt) filt.oninput = (e) => fillLayoutSelect(e.target.value);
+    const aklBtn = panel.querySelector('#kms-akl-update');
+    if (aklBtn) aklBtn.onclick = () => updateFromAkldb();
+    const infoBtn = panel.querySelector('#kms-info');
+    if (infoBtn) infoBtn.onclick = () => openLayoutInfo();
+    panel.querySelector('#kms-color').onchange = (e) => {
+      settings.colorMode = e.target.value;
+      saveSettings(settings);
+      buildBoard();
+      updateNextHighlight();
+    };
+    const hlSel = panel.querySelector('#kms-hl'); if (hlSel) hlSel.onchange = (e) => {
+      settings.highlight = e.target.value;
+      saveSettings(settings);
+      clearHighlight('active-react');
+      clearHighlight('active-next');
+      clearHighlight('active-shift');
+      updateNextHighlight();
+    };
+    const applySize = () => {
+      settings.size = Math.round(Math.min(2, Math.max(0.6, settings.size || 1)) * 20) / 20;
+      saveSettings(settings);
+      const el = panel.querySelector('#kms-size-val');
+      if (el) el.textContent = Math.round(settings.size * 100) + '%';
+      buildBoard();
+    };
+    panel.querySelector('#kms-size-down').onclick = () => {
+      settings.size = (settings.size || 1) - 0.05;
+      applySize();
+    };
+    panel.querySelector('#kms-size-up').onclick = () => {
+      settings.size = (settings.size || 1) + 0.05;
+      applySize();
+    };
+    applySize();
+    panel.querySelector('#kms-mods').onchange = (e) => {
+      settings.showMods = e.target.checked;
+      saveSettings(settings);
+      buildBoard();
+    };
+    panel.querySelector('#kms-top').onchange = (e) => {
+      settings.showTopRow = e.target.checked;
+      saveSettings(settings);
+      buildBoard();
+    };
+    panel.querySelector('#kms-angle').onchange = (e) => {
+      settings.angleMod = e.target.checked;
+      saveSettings(settings);
+      buildBoard();
+    };
+    panel.querySelector('#kms-hide-native').onchange = (e) => {
+      settings.hideNativeKeymap = e.target.checked;
+      saveSettings(settings);
+      document.body.classList.toggle('mt-kms-hide-native', settings.hideNativeKeymap && settings.enabled);
+    };
+    panel.querySelector('#kms-dup').onclick = () => {
+      const base = getLayoutByName(settings.layoutName);
+      const name = prompt('Name for cloned layout:', base.name + '_custom');
+      if (!name) return;
+      const customs = loadCustomLayouts();
+      if (customs.some((c) => c.name === name) || PRESETS.some((p) => p.name === name)) {
+        alert('Name already exists');
+        return;
+      }
+      const frozen = (base.fingersByCode && Object.keys(base.fingersByCode).length)
+        ? { ...base.fingersByCode }
+        : bootstrapFingersByCode(base);
+      customs.push({
+        name,
+        form: settings.form || base.form,
+        map: { ...base.map },
+        fingersByCode: frozen,
+        meta: {
+          ...((base && base.meta) || {}),
+          source: 'custom',
+          userSaved: true,
+          fingermap: settings.colorMode || 'standard',
+          savedColorMode: settings.colorMode || 'standard',
+        },
+      });
+      saveCustomLayouts(customs);
+      settings.layoutName = name;
+      saveSettings(settings);
+      applyAll();
+      syncPanel();
+    };
+    panel.querySelector('#kms-del').onclick = () => {
+      const layout = getLayoutByName(settings.layoutName);
+      if (layout.builtin) {
+        alert('Cannot delete a built-in layout (e.g. qwerty). Select a custom/akldb layout to delete.');
+        return;
+      }
+      if (!confirm('Delete custom layout "' + layout.name + '"?')) return;
+      saveCustomLayouts(loadCustomLayouts().filter((c) => c.name !== layout.name));
+      settings.layoutName = 'qwerty';
+      saveSettings(settings);
+      applyAll();
+      syncPanel();
+    };
+    panel.querySelector('#kms-export').onclick = () => {
+      const layout = getLayoutByName(settings.layoutName);
+      const payload = {
+        version: 1,
+        name: layout.name,
+        form: settings.form || layout.form,
+        style: settings.style,
+        colorMode: settings.colorMode,
+        map: layout.map,
+      };
+      const io = panel.querySelector('#kms-io');
+      const ta = panel.querySelector('#kms-io-text');
+      io.classList.remove('hidden');
+      ta.value = JSON.stringify(payload, null, 2);
+      ta.focus();
+      ta.select();
+      try { navigator.clipboard.writeText(ta.value); } catch (e) {}
+    };
+    panel.querySelector('#kms-import').onclick = () => {
+      panel.querySelector('#kms-io').classList.remove('hidden');
+      panel.querySelector('#kms-io-text').value = '';
+      panel.querySelector('#kms-io-text').focus();
+    };
+    panel.querySelector('#kms-io-close').onclick = () => panel.querySelector('#kms-io').classList.add('hidden');
+    panel.querySelector('#kms-io-apply').onclick = () => {
+      try {
+        const data = JSON.parse(panel.querySelector('#kms-io-text').value);
+        if (!data || !data.map || typeof data.map !== 'object') throw new Error('Need {name, map}');
+        const name = String(data.name || 'imported').trim() || 'imported';
+        const customs = loadCustomLayouts().filter((c) => c.name !== name);
+        const imported = {
+          name,
+          form: data.form === 'iso' ? 'iso' : 'ansi',
+          map: data.map,
+          fingers: data.fingers,
+          fingersByCode: data.fingersByCode,
+        };
+        if (!imported.fingersByCode || !Object.keys(imported.fingersByCode).length) {
+          imported.fingersByCode = bootstrapFingersByCode(imported);
+        }
+        customs.push(imported);
+        saveCustomLayouts(customs);
+        settings.layoutName = name;
+        if (data.form) settings.form = data.form;
+        if (data.style) settings.style = data.style;
+        if (data.colorMode) settings.colorMode = data.colorMode === 'fingers' ? 'nokwts' : data.colorMode;
+        saveSettings(settings);
+        panel.querySelector('#kms-io').classList.add('hidden');
+        applyAll();
+        syncPanel();
+        alert('Imported "' + name + '"');
+      } catch (e) {
+        alert('Import failed: ' + (e && e.message ? e.message : e));
+      }
+    };
+    panel.querySelector('#kms-edit').onclick = () => openEditor();
+  }
+
+  function syncPanel() {
+    const panel = document.getElementById('mt-kms-panel');
+    if (!panel) return;
+    const filt = panel.querySelector('#kms-layout-filter');
+    fillLayoutSelect(filt ? filt.value : '');
+    panel.querySelector('#kms-toggle').textContent = settings.enabled ? 'on' : 'off';
+    panel.querySelector('#kms-color').value = settings.colorMode || 'standard';
+    const hl = panel.querySelector('#kms-hl'); if (hl) hl.value = settings.highlight || 'next';
+    const sv = panel.querySelector('#kms-size-val'); if (sv) sv.textContent = Math.round((settings.size || 1) * 100) + '%';
+    panel.querySelector('#kms-mods').checked = !!settings.showMods;
+    panel.querySelector('#kms-top').checked = !!settings.showTopRow;
+    panel.querySelector('#kms-angle').checked = !!settings.angleMod;
+    panel.querySelector('#kms-hide-native').checked = !!settings.hideNativeKeymap;
+  }
+
+  // ---------- wide editor ----------
+  function openEditor() {
+    let ed = document.getElementById('mt-kms-editor');
+    if (!ed) {
+      ed = document.createElement('div');
+      ed.id = 'mt-kms-editor';
+      ed.innerHTML = `
+        <div class="kms-ed-bar">
+          <strong style="color:var(--main-color,#e2b714)">Edit layout</strong>
+          <label>Fingermap
+            <select id="kms-ed-color">
+              <option value="off">off</option>
+              <option value="standard">standard</option>
+              <option value="nokwts">nokwts</option>
+              <option value="meteorite">meteorite</option>
+            </select>
+          </label>
+          <input id="kms-ed-name" type="text" placeholder="name" style="flex:1;min-width:8rem">
+          <button type="button" id="kms-ed-save">save as custom</button>
+          <button type="button" id="kms-ed-close">close</button>
+        </div>
+        <div class="kms-ed-hint">Drag keys to swap. Double-click to type. lshift/rshift = opposite side for capitals.</div>
+        <div id="kms-ed-board" class="kms-ed-board staggered"></div>
+      `;
+      document.body.appendChild(ed);
+      ed.querySelector('#kms-ed-close').onclick = () => ed.classList.add('hidden');
+      const edCol = ed.querySelector('#kms-ed-color');
+      if (edCol) {
+        edCol.value = settings.colorMode || 'standard';
+        edCol.onchange = (e) => {
+          settings.colorMode = e.target.value;
+          saveSettings(settings);
+          buildBoard();
+          fillEditorBoard();
+          const pc = document.querySelector('#kms-color');
+          if (pc) pc.value = settings.colorMode;
+        };
+      }
+      ed.querySelector('#kms-ed-save').onclick = () => {
+        const name = (ed.querySelector('#kms-ed-name').value || '').trim();
+        if (!name) { alert('Enter a layout name'); return; }
+        if (PRESETS.some((p) => p.name === name)) {
+          alert('That name is a built-in preset. Choose another.');
+          return;
+        }
+        const map = {};
+        ed.querySelectorAll('#kms-ed-board .kms-ed-key[data-code]').forEach((cell) => {
+          const v = cell.dataset.label;
+          if (v != null && String(v).length) map[cell.dataset.code] = String(v);
+        });
+        const customs = loadCustomLayouts().filter((c) => c.name !== name);
+        const src = getLayoutByName(settings.layoutName);
+        // CRITICAL: keep the SOURCE layout's position colors. Do NOT remap from the new letters.
+        const frozen = (src && src.fingersByCode && Object.keys(src.fingersByCode).length)
+          ? { ...src.fingersByCode }
+          : bootstrapFingersByCode(src || {});
+        customs.push({
+          name,
+          form: (src && src.form) || settings.form || 'ansi',
+          map,
+          fingersByCode: frozen,
+          // Do not copy letter→finger map; colors are position-locked now.
+          meta: {
+            ...((src && src.meta) || {}),
+            fingermap: settings.colorMode || 'standard',
+            savedColorMode: settings.colorMode || 'standard',
+            source: 'custom',
+            userSaved: true,
+            likes: (src && src.meta && src.meta.likes) || 0,
+          },
+        });
+        saveCustomLayouts(customs);
+        settings.layoutName = name;
+        saveSettings(settings);
+        applyAll();
+        syncPanel();
+        alert('Saved "' + name + '"');
+      };
+    }
+    ed.classList.remove('hidden');
+    const layout = getLayoutByName(settings.layoutName);
+    ed.querySelector('#kms-ed-name').value = layout.builtin ? layout.name + '_custom' : layout.name;
+    fillEditorBoard();
+  }
+
+  function fillEditorBoard() {
+    const board = document.getElementById('kms-ed-board');
+    if (!board) return;
+    board.innerHTML = '';
+    board.className = 'kms-ed-board ' + (settings.style || 'staggered');
+    const layout = getLayoutByName(settings.layoutName);
+    const form = (layout && layout.form) || settings.form || 'ansi';
+    const rows = form === 'iso' ? ROWS_ISO : ROWS_ANSI;
+    let dragCode = null;
+
+    rows.forEach((rowCodes) => {
+      const row = document.createElement('div');
+      row.className = 'kms-ed-row';
+      rowCodes.forEach((code) => {
+        const cell = document.createElement('div');
+        cell.className = 'kms-ed-key';
+        if (MOD_LABELS[code]) cell.classList.add('mod');
+        const finger = getFingerForKey(code, layout);
+        cell.style.setProperty('--kms-finger', FINGER_COLORS[finger] || FINGER_COLORS.SP);
+        if (settings.colorMode && settings.colorMode !== 'off') {
+          cell.style.background = FINGER_COLORS[finger] || FINGER_COLORS.SP;
+          cell.style.color = '#111';
+        }
+        cell.dataset.code = code;
+        const lab = labelFor(code, layout);
+        cell.dataset.label = lab == null ? '' : String(lab);
+        cell.textContent = lab == null || lab === '' ? '·' : lab;
+        cell.style.setProperty('--kms-w', String(WIDE[code] || 1));
+        cell.draggable = true;
+        cell.addEventListener('dragstart', (e) => {
+          dragCode = code;
+          cell.classList.add('dragging');
+          e.dataTransfer.setData('text/plain', code);
+          e.dataTransfer.effectAllowed = 'move';
+        });
+        cell.addEventListener('dragend', () => {
+          cell.classList.remove('dragging');
+          board.querySelectorAll('.drag-over').forEach((el) => el.classList.remove('drag-over'));
+          dragCode = null;
+        });
+        cell.addEventListener('dragover', (e) => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          cell.classList.add('drag-over');
+        });
+        cell.addEventListener('dragleave', () => cell.classList.remove('drag-over'));
+        cell.addEventListener('drop', (e) => {
+          e.preventDefault();
+          cell.classList.remove('drag-over');
+          const from = e.dataTransfer.getData('text/plain') || dragCode;
+          const to = code;
+          if (!from || from === to) return;
+          const a = board.querySelector('.kms-ed-key[data-code="' + from + '"]');
+          const b = cell;
+          if (!a || !b) return;
+          const la = a.dataset.label || '';
+          const lb = b.dataset.label || '';
+          a.dataset.label = lb;
+          b.dataset.label = la;
+          a.textContent = lb === '' ? '·' : lb;
+          b.textContent = la === '' ? '·' : la;
+        });
+        cell.addEventListener('dblclick', () => {
+          const cur = cell.dataset.label || '';
+          const v = prompt('Label for ' + code, cur);
+          if (v == null) return;
+          cell.dataset.label = v;
+          cell.textContent = v === '' ? '·' : v;
+        });
+        row.appendChild(cell);
+      });
+
+      const kids = Array.from(row.children).filter((el) => el.classList.contains('kms-ed-key'));
+      if (kids.length) {
+        const refGaps = 13;
+        const gaps = kids.length - 1;
+        const extra = refGaps - gaps;
+        if (extra > 0) {
+          const last = kids[kids.length - 1];
+          const cur = parseFloat(last.style.getPropertyValue('--kms-w')) || 1;
+          last.style.setProperty('--kms-w', String(cur + extra * 0.1));
+        }
+      }
+      board.appendChild(row);
+    });
+  }
+
+
+  function applyAll() {
+    injectStyles();
+    ensureRoot();
+    ensureFab();
+    const root = document.getElementById('mt-kms-root');
+    if (!settings.enabled) {
+      root.classList.add('hidden');
+    } else {
+      root.classList.remove('hidden');
+      buildBoard();
+      updateNextHighlight();
+    }
+    document.body.classList.toggle('mt-kms-hide-native', settings.hideNativeKeymap && settings.enabled);
+  }
+
+  const mo = new MutationObserver(() => {
+    if (settings.highlight === 'next') updateNextHighlight();
+    placeRootUnderText();
+  });
+
+  function bindObservers() {
+    const words = document.getElementById('words');
+    if (words) mo.observe(words, { subtree: true, childList: true, characterData: true, attributes: true });
+    const typing = document.getElementById('typingTest');
+    if (typing) mo.observe(typing, { childList: true, subtree: false });
+  }
+
+
+  // Don't let panel/editor typing reach the test
+  document.addEventListener('keydown', (e) => {
+    const t = e.target;
+    if (!t) return;
+    if (t.closest && (t.closest('#mt-kms-panel') || t.closest('#mt-kms-editor'))) {
+      e.stopPropagation();
+      // allow normal typing in inputs
+    }
+  }, true);
+  document.addEventListener('keypress', (e) => {
+    const t = e.target;
+    if (t && t.closest && (t.closest('#mt-kms-panel') || t.closest('#mt-kms-editor'))) {
+      e.stopPropagation();
+    }
+  }, true);
+  document.addEventListener('keyup', (e) => {
+    const t = e.target;
+    if (t && t.closest && (t.closest('#mt-kms-panel') || t.closest('#mt-kms-editor'))) {
+      e.stopPropagation();
+    }
+  }, true);
+
+  document.addEventListener('keydown', onKeyDown, true);
+  document.addEventListener('keyup', onKeyUp, true);
+
+  function init() {
+    injectStyles();
+    applyAll();
+    bindObservers();
+    setInterval(bindObservers, 2000);
+    setInterval(() => {
+      if (settings.enabled) {
+        if (!document.getElementById('mt-kms-root')) applyAll();
+        else placeRootUnderText();
+      }
+    }, 2500);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+
 })();
